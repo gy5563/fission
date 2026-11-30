@@ -269,6 +269,19 @@ export function removeTask(topic: Topic, id: string): boolean {
   touch(topic);
   return true;
 }
+/** Reorder a task among its same-level siblings, moving `activeId` to `overId`'s
+ *  position (its entire subtree moves with it). Returns false if either id is
+ *  missing, identical, or not in the same sibling list. */
+export function reorderTask(topic: Topic, activeId: string, overId: string): boolean {
+  if (activeId === overId) return false;
+  const a = locate(topic.tasks, activeId);
+  const b = locate(topic.tasks, overId);
+  if (!a || !b || a.list !== b.list) return false;
+  const [moved] = a.list.splice(a.index, 1);
+  a.list.splice(b.index, 0, moved!);
+  touch(topic);
+  return true;
+}
 export function toMarkdown(topic: Topic): string {
   const p = topicProgress(topic);
   const lines: string[] = [

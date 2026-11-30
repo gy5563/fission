@@ -1,8 +1,10 @@
 import './style.css';
+import * as React from 'react';
+import { flushSync } from 'react-dom';
+import { createRoot } from 'react-dom/client';
 import {
   type Topic,
   type TaskNode,
-  type CheckState,
   MAX_DEPTH,
   loadTopics,
   sanitizeTopics,
@@ -11,21 +13,20 @@ import {
   locate,
   addTask,
   removeTask,
-  canIndent,
+  reorderTask,
   indentBlockReason,
   indentTask,
-  canOutdent,
   outdentTask,
   progress,
   topicProgress,
   countNodes,
-  checkState,
   toggleDone,
   touch,
   toMarkdown,
   slugify,
 } from '../../utils/tree';
 import { downloadText } from '../../utils/download';
+import { TaskTree, type TaskLabel } from './TaskTree';
 
 // Minimal typing — TS's DOM lib may not ship DocumentPictureInPicture yet.
 interface DocPip {
@@ -86,12 +87,7 @@ let editTargetId: string | null = null;
 let editOriginalText = '';
 let editResizeWin: Window | null = null;
 let fadeOn = true;
-const INDENT = 18; // px per tier
-const CLAMP_H = 44; // 2 lines (leading-5 = 20px) + 4px vertical padding
-
-// Row labels are display-only spans; relayout re-measures the 2-line clamp
-// after the ✎ popover changes the text in place (no re-render mid-edit).
-type TaskLabel = HTMLSpanElement & { relayout?: () => void };
+let treeRev = 0;
 
 // Static markup only — all user text goes through .value / textContent.
 document.querySelector<HTMLDivElement>('#app')!.innerHTML = `
@@ -171,6 +167,18 @@ document.querySelector<HTMLDivElement>('#app')!.innerHTML = `
 
 const topicsEl = document.getElementById('topics')!;
 const treeEl = document.getElementById('tree')!;
+let treeRoot = createRoot(treeEl);
+
+// Recreate the React root whenever #tree moves between the board window and
+// Document PiP. Adopting existing DOM nodes into another document updates
+// ownerDocument but preserves their original window's prototypes, which breaks
+// @dnd-kit's cross-realm instanceof checks (getOwnerDocument / MouseSensor).
+function remountTreeRoot() {
+  flushSync(() => {
+    treeRoot.unmount();
+  });
+  treeRoot = createRoot(treeEl);
+}
 // Cached node reference: the mount MOVES into the PiP document while floating,
 // so document.getElementById('topic-view') in the opener returns null there.
 const topicViewEl = document.getElementById('topic-view')!;
@@ -342,37 +350,6 @@ function renderTopics() {
 }
 
 // --- Tree ----------------------------------------------------------------------
-const cbClass = (s: CheckState) =>
-  'flex h-4 w-4 shrink-0 items-center justify-center rounded-full border text-[9px] leading-none ' +
-  (s === 'all'
-    ? 'border-green-600 bg-green-600 text-white'
-    : 'border-neutral-300 bg-white text-transparent hover:border-neutral-400');
-
-const cbGlyph = (s: CheckState) => (s === 'all' ? '✓' : '');
-
-// Fold chevron: Lucide-style stroke with round caps/joins (soft corners), built
-// via createElementNS so no innerHTML is involved. Right = collapsed, down = open.
-const chevronSvg = (collapsed: boolean | undefined) => {
-  const NS = 'http://www.w3.org/2000/svg';
-  const svg = document.createElementNS(NS, 'svg');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('fill', 'none');
-  svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', '2.5');
-  svg.setAttribute('stroke-linecap', 'round');
-  svg.setAttribute('stroke-linejoin', 'round');
-  svg.setAttribute('class', 'h-4 w-4');
-  svg.setAttribute('aria-hidden', 'true');
-  const path = document.createElementNS(NS, 'path');
-  path.setAttribute('d', collapsed ? 'm9 18 6-6-6-6' : 'm6 9 6 6 6-6');
-  svg.appendChild(path);
-  return svg;
-};
-
-const textClass = (done: boolean) =>
-  'block w-full whitespace-pre-wrap break-words rounded-md border border-transparent px-1 py-0.5 text-sm leading-5 outline-none' +
-  (done ? ' text-neutral-400 line-through' : '');
-
 const badgeClass = (p: { done: number; total: number }) =>
   'shrink-0 text-[10px] tabular-nums ' +
   (p.total === 0
@@ -443,190 +420,78 @@ function deleteTask(n: TaskNode, force = false) {
 }
 
 function renderTree(focusId?: string | null) {
-  treeEl.innerHTML = '';
-  const t = active();
-  if (!t) return;
-
-  const build = (nodes: TaskNode[], depth: number) => {
-    for (const n of nodes) {
-      const row = document.createElement('div');
-      row.dataset.id = n.id;
-      row.className =
-        'row group flex min-w-full items-center gap-1 rounded-md px-1 py-0.5 hover:bg-neutral-100' +
-        (n.id === focusedTaskId ? ' row-active' : '');
-      row.style.paddingLeft = `${(depth - 1) * INDENT + 4}px`;
-
-      // Fold chevron (parents only); a same-width spacer keeps leaf rows aligned.
-      let fold: HTMLElement;
-      if (n.children.length) {
-        const b = document.createElement('button');
-        b.className =
-          'flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-neutral-400 hover:bg-neutral-100 hover:text-neutral-700';
-        b.appendChild(chevronSvg(n.collapsed));
-        b.title = n.collapsed ? 'Expand subtasks' : 'Collapse subtasks';
-        b.dataset.fold = n.id;
-        b.addEventListener('click', (e) => {
-          e.stopPropagation();
-          markActiveRow(n.id);
-          n.collapsed = !n.collapsed;
-          touch(t);
-          renderTree();
-          save();
-        });
-        fold = b;
-      } else {
-        const sp = document.createElement('span');
-        sp.className = 'h-6 w-6 shrink-0';
-        fold = sp;
+  const t = active() ?? null;
+  treeRev += 1;
+  const element = React.createElement(TaskTree, {
+    topic: t,
+    rev: treeRev,
+    focusedTaskId,
+    expandedIds,
+    getEditTargetId: () => editTargetId,
+    overlayContainer: treeEl.ownerDocument.body,
+    fmtRemaining,
+    onFocusTask: (id, label) => {
+      markActiveRow(id);
+      snapTo(label);
+    },
+    onToggleFold: (id) => {
+      const cur = active();
+      const loc = cur && locate(cur.tasks, id);
+      if (!cur || !loc) return;
+      markActiveRow(id);
+      loc.node.collapsed = !loc.node.collapsed;
+      touch(cur);
+      renderTree();
+      save();
+    },
+    onToggleDone: (id) => {
+      const cur = active();
+      if (!cur) return;
+      markActiveRow(id);
+      toggleDone(cur, id);
+      renderTree();
+      save();
+    },
+    onToggleEdit: (id) => {
+      if (editTargetId === id && !editPop.classList.contains('hidden')) closeEditPop();
+      else openEditPop(id);
+    },
+    onOpenEdit: (id) => openEditPop(id),
+    onAddSubtask: (parentId) => {
+      const cur = active();
+      if (!cur) return;
+      const node = addTask(cur, parentId);
+      if (node) {
+        renderTree(node.id);
+        save();
+        openEditPop(node.id);
       }
-
-      // Checkbox — toggles the whole subtree (down-only); parent flag is independent of children.
-      const state = checkState(n);
-      const cb = document.createElement('button');
-      cb.className = cbClass(state);
-      cb.textContent = cbGlyph(state);
-      cb.title = n.children.length
-        ? state === 'all'
-          ? 'Uncheck all subtasks'
-          : 'Check all subtasks'
-        : n.done
-          ? 'Mark as not done'
-          : 'Mark as done';
-      cb.addEventListener('click', () => {
-        markActiveRow(n.id);
-        toggleDone(t, n.id);
+    },
+    onIndent: (id) => doIndent(id),
+    onOutdent: (id) => doOutdent(id),
+    onDelete: (node) => deleteTask(node),
+    onOpenTimer: (id) => {
+      markActiveRow(id);
+      openTimerPop(id);
+    },
+    onDragStartTask: (id) => {
+      closeEditPop(false);
+      closeTimerPop();
+      markActiveRow(id);
+    },
+    onReorder: (activeTaskId, overTaskId) => {
+      const cur = active();
+      if (!cur) return;
+      if (reorderTask(cur, activeTaskId, overTaskId)) {
         renderTree();
         save();
-      });
-
-      // Wrapped, auto-growing text label (display-only span); clamped to 2 lines
-      // unless focused/pinned open/being edited in the ✎ popover.
-      const textWrap = document.createElement('div');
-      textWrap.className = 'min-w-[220px] flex-1';
-      const label = document.createElement('span') as TaskLabel;
-      label.className = textClass(n.done);
-      label.textContent = n.text;
-      label.tabIndex = 0; // focusable: row click activates, Enter opens the ✎ editor
-      label.dataset.label = n.id;
-      label.dataset.placeholder = depth === 1 ? 'Task…' : 'Subtask…';
-      textWrap.appendChild(label);
-
-      const expandBtn = document.createElement('button');
-      expandBtn.className =
-        'shrink-0 rounded-md px-1 text-[10px] leading-4 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-700';
-      expandBtn.title = 'Expand / collapse text';
-      expandBtn.style.display = 'none';
-
-      let open = expandedIds.has(n.id);
-      const layoutText = () => {
-        // The span grows with its content; clamping is a max-height. scrollHeight
-        // still reports the full text height while clamped (overflow:hidden).
-        const overflowing = label.scrollHeight > CLAMP_H + 1;
-        const clamped = !open && document.activeElement !== label && editTargetId !== n.id;
-        const clamp = clamped && overflowing;
-        // border-box: add the label's vertical borders so 2 lines + padding fit.
-        const borderV = label.offsetHeight - label.clientHeight;
-        label.style.maxHeight = clamp ? `${CLAMP_H + borderV}px` : '';
-        label.style.overflow = clamp ? 'hidden' : '';
-        expandBtn.style.display = overflowing ? '' : 'none';
-        expandBtn.textContent = open ? '⤡' : '⤢';
-      };
-      label.relayout = layoutText;
-
-      label.addEventListener('focus', () => {
-        markActiveRow(n.id);
-        layoutText();
-        snapTo(label);
-      });
-      label.addEventListener('blur', () => layoutText());
-      expandBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        e.preventDefault();
-        open = !open;
-        if (open) expandedIds.add(n.id);
-        else expandedIds.delete(n.id);
-        layoutText();
-      });
-      label.addEventListener('keydown', (e) => {
-        // The label never edits in place; Enter opens the ✎ popover (the ✎
-        // button is hover-revealed, so this keeps editing keyboard-reachable).
-        if (e.key === 'Enter' && !e.shiftKey) {
-          e.preventDefault();
-          openEditPop(n.id);
-        }
-      });
-
-      const badge = document.createElement('span');
-      badge.dataset.badge = n.id;
-      badge.className = badgeClass(progress(n));
-
-      // Countdown chip; the 1s tick updates its text in place (no re-render).
-      let timerChip: HTMLElement | null = null;
-      if (n.timer) {
-        const done = n.timer.endsAt <= Date.now();
-        const chip = document.createElement('span');
-        chip.dataset.timerId = n.id;
-        chip.dataset.ends = String(n.timer.endsAt);
-        chip.dataset.state = done ? 'done' : 'running';
-        chip.className =
-          'shrink-0 cursor-pointer rounded border border-neutral-200 px-1 text-[10px] tabular-nums text-neutral-500' +
-          (done ? ' timer-done' : '');
-        chip.textContent = done ? '⏰ time’s up' : `⏱ ${fmtRemaining(n.timer.endsAt)}`;
-        chip.title = 'Timer — click to change or cancel';
-        chip.addEventListener('click', (e) => {
-          e.stopPropagation();
-          markActiveRow(n.id);
-          openTimerPop(n.id);
-        });
-        if (done) row.classList.add('row-timer-done');
-        timerChip = chip;
       }
-
-      const actions = document.createElement('span');
-      actions.className = 'flex shrink-0 items-center gap-0.5 opacity-0 group-hover:opacity-100';
-      const mkBtn = (label: string, title: string, fn: () => void) => {
-        const b = document.createElement('button');
-        b.className = 'rounded-md px-1 text-xs text-neutral-400 hover:bg-neutral-100 hover:text-neutral-700';
-        b.textContent = label;
-        b.title = title;
-        b.addEventListener('click', (e) => {
-          e.stopPropagation();
-          fn();
-        });
-        actions.appendChild(b);
-        return b;
-      };
-      const editBtn = mkBtn('✎', 'Edit task', () => {
-        if (editTargetId === n.id && !editPop.classList.contains('hidden')) closeEditPop();
-        else openEditPop(n.id);
-      });
-      editBtn.dataset.edit = n.id;
-      if (depth < MAX_DEPTH) {
-        mkBtn('＋', 'Add subtask', () => {
-          const node = addTask(t, n.id);
-          if (node) {
-            renderTree(node.id);
-            save();
-            openEditPop(node.id);
-          }
-        });
-      }
-      if (canIndent(t, n.id)) mkBtn('→', 'Indent (Tab)', () => doIndent(n.id));
-      if (canOutdent(t, n.id)) mkBtn('←', 'Outdent (Shift+Tab)', () => doOutdent(n.id));
-      mkBtn('×', 'Delete task', () => deleteTask(n));
-
-      // Clicking anywhere on the row (except its buttons) focuses its text → activates it.
-      row.addEventListener('click', (e) => {
-        if ((e.target as HTMLElement).closest('button')) return;
-        label.focus();
-      });
-      row.append(fold, cb, textWrap, expandBtn, badge, ...(timerChip ? [timerChip] : []), actions);
-      treeEl.appendChild(row);
-      layoutText(); // measure once the label is in the DOM
-      if (!n.collapsed) build(n.children, depth + 1);
-    }
-  };
-  build(t.tasks, 1);
+    },
+  });
+  flushSync(() => {
+    treeRoot.render(element);
+  });
+  if (!t) return;
   updateBadges();
   if (focusId) {
     const label = labelFor(focusId);
@@ -678,7 +543,7 @@ function renderTopicView() {
 }
 
 function selectTopic(id: string | null) {
-  closeEditPop();
+  closeEditPop(false);
   activeId = id;
   focusedTaskId = null;
   renderTopics();
@@ -792,13 +657,16 @@ function openEditPop(id: string) {
   editText.setSelectionRange(editText.value.length, editText.value.length);
 }
 
-function closeEditPop() {
+function closeEditPop(sync = true) {
   const id = editTargetId;
   editPop.classList.add('hidden');
   editTargetId = null;
   editResizeWin?.removeEventListener('resize', positionEditPop);
   editResizeWin = null;
-  if (id) labelFor(id)?.relayout?.();
+  if (id) {
+    if (sync) renderTree();
+    else labelFor(id)?.relayout?.();
+  }
 }
 
 /** Esc: restore the text the popover opened with, then close. */
@@ -1068,6 +936,10 @@ async function floatIntoPip() {
     win.document.addEventListener('mouseleave', () => applyFade(true));
     mount.classList.remove('hidden');
     mount.classList.add('flex');
+    // Recreate the React root in the PiP document so every tree node gets PiP's
+    // prototypes and SortableOverlay portals into pipWin.document.body.
+    remountTreeRoot();
+    renderTree();
     document.getElementById('empty')!.classList.add('hidden');
     document.getElementById('empty')!.classList.remove('flex');
     const ph = document.getElementById('pip-placeholder')!;
@@ -1079,6 +951,7 @@ async function floatIntoPip() {
       if (!pipWin) return; // already docked — pagehide and explicit Dock can both run
       pipWin = null;
       originalParent.append(mount);
+      remountTreeRoot();
       mount.classList.remove('fade-idle');
       ph.classList.add('hidden');
       ph.classList.remove('flex');

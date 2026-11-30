@@ -1,8 +1,12 @@
 @import 'tailwindcss';
 
+@theme {
+  --color-ring: var(--color-neutral-400);
+}
+
 /* Tailwind v4's preflight gives buttons cursor:default — restore the pointer
-   for every button (static markup and dynamically built rows/popovers alike). */
-button:not(:disabled) {
+   for every button except Dice UI drag handles (which use grab/grabbing). */
+button:not(:disabled):not([data-slot='sortable-item-handle']) {
   cursor: pointer;
 }
 

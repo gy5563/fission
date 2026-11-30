@@ -20,6 +20,7 @@ import {
   canOutdent,
   outdentTask,
   removeTask,
+  reorderTask,
   toMarkdown,
   slugify,
 } from '../utils/tree.ts';
@@ -136,6 +137,38 @@ test('removeTask and countNodes', () => {
   assert.ok(removeTask(topic, p.id));
   assert.equal(countNodes(topic.tasks), 0);
   assert.equal(removeTask(topic, 'ghost'), false);
+});
+
+test('reorderTask: swaps same-level siblings with subtrees intact, blocks cross-level', () => {
+  const topic = newTopic('reorder');
+  const a = addTask(topic, null, 'A');
+  const a1 = addTask(topic, a.id, 'A1');
+  const a2 = addTask(topic, a.id, 'A2');
+  const a3 = addTask(topic, a.id, 'A3');
+  const b = addTask(topic, null, 'B');
+  const b1 = addTask(topic, b.id, 'B1');
+  const c = addTask(topic, null, 'C');
+
+  // Root level forward: A -> C => [B, C, A], subtree of A moves with A
+  assert.equal(reorderTask(topic, a.id, c.id), true);
+  assert.deepEqual(topic.tasks.map((n) => n.id), [b.id, c.id, a.id]);
+  assert.deepEqual(topic.tasks[2].children.map((n) => n.id), [a1.id, a2.id, a3.id]);
+
+  // Root level backward: A -> B => [A, B, C]
+  assert.equal(reorderTask(topic, a.id, b.id), true);
+  assert.deepEqual(topic.tasks.map((n) => n.id), [a.id, b.id, c.id]);
+
+  // Nested same-level siblings: A3 -> A1 => [A3, A1, A2]
+  assert.equal(reorderTask(topic, a3.id, a1.id), true);
+  assert.deepEqual(a.children.map((n) => n.id), [a3.id, a1.id, a2.id]);
+
+  // Cross-level / different parent blocked
+  assert.equal(reorderTask(topic, a1.id, b.id), false);
+  assert.equal(reorderTask(topic, a1.id, b1.id), false);
+  assert.equal(reorderTask(topic, a.id, a.id), false);
+  assert.equal(reorderTask(topic, a.id, 'ghost'), false);
+  assert.deepEqual(topic.tasks.map((n) => n.id), [a.id, b.id, c.id]);
+  assert.deepEqual(a.children.map((n) => n.id), [a3.id, a1.id, a2.id]);
 });
 
 test('toMarkdown + slugify', () => {
